@@ -1,8 +1,4 @@
-# Source global definitions
-if [ -f /etc/bashrc ]; then
-    . /etc/bashrc
-fi
-
+# Managed by install.sh
 export EDITOR=hx
 export PATH=$PATH:~/bin
 export PATH=$PATH:~/.local/bin
