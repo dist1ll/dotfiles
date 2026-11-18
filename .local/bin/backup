@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Back up directories to Proton Drive as numbered tar.gz archives.
+
+  backup push PATH   Upload to /my-files/NAME/NAME-N.tar.gz using the next number.
+  backup pull NAME   Restore the highest numbered archive into a new ./NAME.
+
+NAME is the source directory's basename. Both commands show the Drive account
+and ask for confirmation. Uploads are append-only.
+
+Requires Linux, Python 3.12+, GNU tar/gzip, and proton-drive on PATH.
+Sign in first with: proton-drive auth login
+"""
+
+import argparse
+from contextlib import contextmanager
+import ctypes
+import errno
+import gzip
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+ROOT = "/my-files"
+
+
+class BackupError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise BackupError(message)
+
+
+def check_name(name):
+    require(name and name not in {".", ".."} and not name.startswith("-")
+            and not any(c in name for c in "/\\")
+            and name.isprintable() and name == name.strip(), "Invalid directory name.")
+    return name
+
+
+def show_plan(action, email, source, destination):
+    print(f"The following backup will be {action}:\n"
+          f"  Source:       {source!r}\n"
+          f"  Destination:  {destination!r}\n"
+          f"  Account:      {email}")
+
+
+def confirm():
+    try:
+        return input("\nContinue? [y/N] ").strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
+    finally:
+        print()
+
+
+@contextmanager
+def stage(number, message):
+    line = f"({number}/3) {message} ..."
+    print(line, end="", flush=True)
+    result = "failed"
+    try:
+        yield
+        result = "done"
+    finally:
+        print("." * (50 - len(line)) + f"[{result}]", flush=True)
+
+
+def drive(command, *args):
+    result = subprocess.run(
+        ["proton-drive", "filesystem", command, "--json", *map(str, args)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    require(result.returncode == 0, f"proton-drive {command} failed: {result.stderr.strip()!r}")
+    return json.loads(result.stdout)
+
+
+def account():
+    node = drive("info", ROOT)
+    uid, email = node["uid"], node["ownedBy"]["email"]
+    require(isinstance(uid, str) and uid and isinstance(email, str)
+            and email and email.isprintable(), "Cannot identify the Drive account.")
+    return uid, email
+
+
+def entries(path):
+    nodes = drive("list", path)
+    require(isinstance(nodes, list), "Invalid Drive listing.")
+    result = {}
+    for node in nodes:
+        require(node["name"]["ok"] is True, "Cannot decrypt a remote name.")
+        name = node["name"]["value"]
+        require(isinstance(name, str) and name and isinstance(node["uid"], str)
+                and node["uid"], "Invalid remote entry.")
+        require(name not in result, f"Duplicate remote name: {name!r}")
+        result[name] = node
+    return result
+
+
+def inventory(name):
+    folder = entries(ROOT).get(name)
+    if folder is None:
+        return None, {}
+    require(folder["type"] == "folder", f"Remote {name!r} is not a folder.")
+    backups = {}
+    for filename, node in entries(f"{ROOT}/{name}").items():
+        match = re.fullmatch(re.escape(name) + r"-([0-9]+)\.tar\.gz", filename)
+        if match:
+            require(node["type"] == "file", f"Backup is not a file: {filename!r}")
+            counter = int(match[1])
+            require(counter not in backups, f"Duplicate backup counter: {counter}")
+            backups[counter] = filename
+    return folder["uid"], backups
+
+
+def transfer(operation, source, target):
+    summary = drive(operation, "--file-conflict-strategy", "skip",
+                    "--folder-conflict-strategy", "skip", source, target)
+    require(summary["transferredItems"] == 1 and summary["skippedItems"] == 0
+            and summary["failedItems"] == 0, f"{operation} failed or was skipped.")
+
+
+def validate_members(archive, destination):
+    """Use Python's safety filter; additionally reject ambiguous archive paths."""
+    members = archive.getmembers()
+    names = {}
+    for member in members:
+        path = PurePosixPath(member.name)
+        name = str(path)
+        require(not path.is_absolute() and ".." not in path.parts,
+                f"Unsafe archive path: {member.name!r}")
+        require(name != "." or member.isdir(), "Archive root must be a directory.")
+        require(name not in names, f"Duplicate archive path: {member.name!r}")
+        names[name] = member
+        tarfile.data_filter(member, str(destination))
+    for name in names:
+        for parent in PurePosixPath(name).parents:
+            entry = names.get(str(parent))
+            require(entry is None or entry.isdir(), f"Archive parent is not a directory: {str(parent)!r}")
+    return members
+
+
+def build_archive(source, archive_path):
+    # TAR_OPTIONS can contain --remove-files or suppress warnings. Never inherit it.
+    result = subprocess.run(
+        ["tar", "--create", "--gzip", "--file", str(archive_path), "--directory", str(source), "."],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        env={**os.environ, "TAR_OPTIONS": "", "GZIP": ""},
+    )
+    # GNU tar can skip sockets with a warning and exit 0. All warnings are fatal.
+    require(result.returncode == 0 and not result.stderr, f"Archiving failed: {result.stderr.strip()!r}")
+    with tarfile.open(archive_path, "r:gz") as archive:
+        validate_members(archive, archive_path.parent / "validation")
+
+
+def publish_directory(staged, destination):
+    """Atomically install a whole restore, refusing even a racing empty directory."""
+    # os.rename/os.replace can overwrite an empty directory. Linux's no-replace
+    # rename gives us an atomic guarantee without a check-then-rename race.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise BackupError("This tool needs Linux renameat2 for safe, atomic restores.")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        if error in (errno.EEXIST, errno.ENOTEMPTY):
+            raise BackupError(f"Destination already exists: {destination!s}")
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+def push(path):
+    source = Path(os.path.abspath(path))
+    name = check_name(source.name)
+    source_stat = source.lstat()
+    require(stat.S_ISDIR(source_stat.st_mode), "PATH must be a real directory.")
+    identity = account()
+    folder, backups = inventory(name)
+    counter = max(backups, default=0) + 1
+    filename = f"{name}-{counter}.tar.gz"
+    remote = f"{ROOT}/{name}"
+    show_plan("uploaded", identity[1], str(source), f"{remote}/{filename}")
+    if not confirm():
+        print("  Cancelled. No upload performed.")
+        return
+
+    require(os.path.samestat(source_stat, source.lstat()), "Source directory changed; run push again.")
+    with tempfile.TemporaryDirectory(prefix="backup-push-") as temporary:
+        work = Path(temporary)
+        require(not work.resolve().is_relative_to(source.resolve()), "Set TMPDIR outside PATH.")
+        archive = work / filename
+        with stage(1, "Archiving directory"):
+            build_archive(source, archive)
+        # The prompt and compression can take time; never silently change an
+        # approved destination or account when another process changes state.
+        with stage(2, "Checking Proton Drive"):
+            require(account() == identity and inventory(name) == (folder, backups),
+                    "Drive account or backups changed; run push again.")
+        size = archive.stat().st_size
+        size_label = f"{size / 1024:.1f} KiB" if size >= 1024 else f"{size} bytes"
+        with stage(3, f"Uploading {size_label}"):
+            if folder is None:
+                drive("create-folder", ROOT, name)
+            transfer("upload", archive, remote)
+
+
+def pull(name):
+    check_name(name)
+    destination = Path.cwd() / name
+    # lexists also detects dangling symlinks. Check before any Drive access.
+    require(not os.path.lexists(destination), f"Destination already exists: {destination}")
+    identity = account()
+    folder, backups = inventory(name)
+    require(backups, f"No backups found for {name!r}.")
+    filename = backups[max(backups)]
+    remote = f"{ROOT}/{name}/{filename}"
+    show_plan("restored", identity[1], remote, str(destination))
+    if not confirm():
+        print("  Cancelled. No download performed.")
+        return
+    with stage(1, "Checking Proton Drive"):
+        require(account() == identity and inventory(name) == (folder, backups),
+                "Drive account or backups changed; run pull again.")
+    # Same filesystem as the destination, so publishing can be one atomic rename.
+    with tempfile.TemporaryDirectory(prefix=".backup-pull-", dir=Path.cwd()) as temporary:
+        work = Path(temporary)
+        archive_path = work / filename
+        with stage(2, "Downloading archive"):
+            transfer("download", remote, work)
+            require(not archive_path.is_symlink() and archive_path.is_file(), "Missing downloaded archive.")
+        staged = work / "contents"
+        with stage(3, "Restoring directory"):
+            staged.mkdir(mode=0o700)
+            with gzip.open(archive_path, "rb") as compressed, tarfile.open(fileobj=compressed, mode="r:") as archive:
+                members = validate_members(archive, staged)
+                archive.extractall(staged, members=members, filter="data")
+                # Tar stops at its end marker, before gzip necessarily checks its
+                # trailer. Consume the rest to verify the CRC and catch truncation.
+                while compressed.read(1024 * 1024):
+                    pass
+            publish_directory(staged, destination)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("push", help="confirm, archive a directory, and upload it").add_argument("path", metavar="PATH")
+    sub.add_parser("pull", help="restore the highest numbered backup into a new directory").add_argument("name", metavar="DIR_NAME")
+    args = parser.parse_args(argv)
+    try:
+        require(sys.version_info >= (3, 12) and sys.platform.startswith("linux"),
+                "backup requires Linux and Python 3.12+.")
+        if args.command == "push":
+            push(args.path)
+        else:
+            pull(args.name)
+    except (KeyError, TypeError):
+        print("backup: unexpected Proton Drive JSON; stopping", file=sys.stderr)
+        return 1
+    except (BackupError, OSError, tarfile.TarError, EOFError, ValueError) as exc:
+        print(f"backup: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nbackup: interrupted", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
