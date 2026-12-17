@@ -1,30 +1,42 @@
 #!/usr/bin/env python3
-"""Back up directories to Proton Drive as numbered tar.gz archives.
+"""Back up Lore repositories to Proton Drive.
 
-  backup push PATH   Upload to /my-files/NAME/NAME-N.tar.gz using the next number.
-  backup pull NAME   Restore the highest numbered archive into a new ./NAME.
+  backup push [PATH]            Back up a clean Lore repository (default: current repo).
+  backup pull NAME [DEST]       Restore the latest backup into a new directory.
+  backup pull NAME --number N   Restore an earlier backup.
 
-NAME is the source directory's basename. Both commands show the Drive account
-and ask for confirmation. Uploads are append-only.
+NAME is the name reported by Lore. Backups are numbered and append-only.
+Push saves the local .lore store, including history and branches. Commit
+pending changes first. Ignored working files are omitted. Allow temporary
+space for the archive and a test checkout. Pull skips old folder archives
+and never overwrites a destination. Shared stores and virtual checkouts
+are unsupported.
 
-Requires Linux, Python 3.12+, GNU tar/gzip, and proton-drive on PATH.
-Sign in first with: proton-drive auth login
+Requires Linux, Python 3.12+, GNU tar/gzip, lore and proton-drive on PATH.
+Sign in first with 'proton-drive auth login'.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
+from dataclasses import dataclass
 import errno
+import fcntl
 import gzip
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
+from urllib.parse import quote
+import zlib
 
 
 ROOT = "/my-files"
@@ -40,14 +52,115 @@ def require(condition, message):
 
 
 def check_name(name):
-    require(name and name not in {".", ".."} and not name.startswith("-")
-            and not any(c in name for c in "/\\")
-            and name.isprintable() and name == name.strip(), "Invalid directory name.")
+    require(isinstance(name, str) and name.isprintable() and "\\" not in name
+            and all(part not in {"", ".", "..", ".lore"} and not part.startswith("-")
+                    and part == part.strip() for part in name.split("/")),
+            "Invalid Lore repository name.")
     return name
 
 
-def show_plan(action, email, source, destination):
-    print(f"The following backup will be {action}:\n"
+@dataclass(frozen=True)
+class Repository:
+    name: str
+    id: str
+    branch: str
+    number: int
+    revision: str
+
+    def __str__(self):
+        return f"{self.name} on {self.branch}@{self.number} ({self.revision[:12]})"
+
+
+def lore(root, *args):
+    """Run only against this instance. Lore emits a stream of JSON events."""
+    argv = ["lore", "--offline", "--local", "--no-gc", "--no-block", "--non-interactive",
+            "--json", "--repository", str(root), *args]
+    command = "lore " + " ".join(args)
+    events = {}
+    try:
+        # A reset emits an event per file. Keep only the first of each kind.
+        with tempfile.TemporaryFile(mode="w+t") as errors, subprocess.Popen(
+            argv, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+        ) as process:
+            for line in process.stdout:
+                event = json.loads(line)
+                tag, data = event["tagName"], event["data"]
+                if tag == "log" and data["level"] in {"error", "warn"}:
+                    raise BackupError(f"{command}: {data['message'].splitlines()[0]}")
+                events.setdefault(tag, data)
+            if process.wait() or events.get("complete", {}).get("status") != 0:
+                errors.seek(0)
+                raise BackupError(f"{command} failed: {errors.read().strip() or 'incomplete Lore output'}")
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise BackupError(f"Unexpected JSON from {command}.") from exc
+    return events
+
+
+def check_store(root):
+    store = root / ".lore"
+    require(store.is_dir() and not store.is_symlink(), f"Not a Lore repository: {root}")
+    for entry in ("config.toml", "id", "instance"):
+        path = store / entry
+        require(path.is_file() and not path.is_symlink(), f"Missing or unsafe Lore file: {path}")
+    unsupported = "Backup needs a self-contained .lore store. Shared stores and virtual checkouts are unsupported."
+    require(all(path.is_dir() and not path.is_symlink()
+                for path in (store / "mutable", store / "immutable")), unsupported)
+    # Lore's --no-block does not cover every lock it opens.
+    with locked_store(root), (store / "config.toml").open("rb") as config_file:
+        config = tomllib.load(config_file)
+    shared = config.get("shared_store_to_use", {})
+    vfs = config.get("vfs", {})
+    require(isinstance(shared, dict) and isinstance(vfs, dict), "Invalid Lore store configuration.")
+    require(not shared.get("use_shared_store") and vfs.get("vfs_type", "None") == "None", unsupported)
+
+
+def clean_repository(root):
+    check_store(root)
+    info = lore(root, "--dry-run", "repository", "info")
+    # A plain status misses edits made outside Lore. A staged anchor can
+    # persist after a clean scan, so check the actual changes and merge state.
+    status = lore(root, "--dry-run", "status", "--scan")
+    try:
+        repo = info["repositoryData"]
+        revision = status["repositoryStatusRevision"]
+        counts = status["repositoryStatusSummary"]
+        changed = status.get("repositoryStatusFile")
+        if (changed or any(counts[key] for key in ("adds", "deletes", "modifies", "moves", "copies"))
+                or revision["revisionMerged"] != "0" * 64):
+            example = f" including {changed['path']!r}" if changed else ""
+            raise BackupError(f"Pending Lore changes{example}. Run 'lore status --scan' "
+                              "and resolve or commit them first.")
+        require(re.fullmatch(r"[a-f0-9]{32}", repo["id"]) and repo["id"] == revision["repository"]
+                and re.fullmatch(r"[a-f0-9]{64}", revision["revision"])
+                and isinstance(revision["revisionNumber"], int) and revision["branchName"].isprintable(),
+                "Invalid or inconsistent Lore revision.")
+        return Repository(check_name(repo["name"]), repo["id"], revision["branchName"],
+                          revision["revisionNumber"], revision["revision"])
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise BackupError("Unexpected repository information from Lore.") from exc
+
+
+@contextmanager
+def locked_store(root):
+    """Exclude Lore writes while reading the instance and both local stores."""
+    with ExitStack() as stack:
+        for directory in (".lore", ".lore/immutable", ".lore/mutable"):
+            path = root / directory / "lock"
+            # A newly created instance has only the two store locks.
+            if directory == ".lore" and not os.path.lexists(path):
+                continue
+            require(stat.S_ISREG(path.lstat().st_mode), f"Invalid Lore lock file: {path}")
+            lock = stack.enter_context(path.open("rb"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise BackupError("Lore repository is in use. Retry when it is idle.") from exc
+        yield
+
+
+def show_plan(action, email, source, destination, repo, counter):
+    print(f"Lore backup #{counter} will be {action}:\n"
+          f"  Repository:   {repo}\n"
           f"  Source:       {source!r}\n"
           f"  Destination:  {destination!r}\n"
           f"  Account:      {email}")
@@ -72,6 +185,13 @@ def stage(number, message):
         result = "done"
     finally:
         print("." * (50 - len(line)) + f"[{result}]", flush=True)
+
+
+def size_label(size):
+    for unit in ("bytes", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size} bytes" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
 
 
 def drive(command, *args):
@@ -105,20 +225,23 @@ def entries(path):
     return result
 
 
-def inventory(name):
-    folder = entries(ROOT).get(name)
+def inventory(key):
+    folder = entries(ROOT).get(key)
     if folder is None:
-        return None, {}
-    require(folder["type"] == "folder", f"Remote {name!r} is not a folder.")
+        return None, None, {}
+    require(folder["type"] == "folder", f"Remote {key!r} is not a folder.")
+    repo_id = None
     backups = {}
-    for filename, node in entries(f"{ROOT}/{name}").items():
-        match = re.fullmatch(re.escape(name) + r"-([0-9]+)\.tar\.gz", filename)
+    for filename, node in entries(f"{ROOT}/{key}").items():
+        match = re.fullmatch(r"([a-f0-9]{32})-([1-9][0-9]*)\.lore\.tar\.gz", filename)
         if match:
             require(node["type"] == "file", f"Backup is not a file: {filename!r}")
-            counter = int(match[1])
+            require(repo_id in {None, match[1]}, f"Multiple Lore repositories in {key!r}.")
+            repo_id = match[1]
+            counter = int(match[2])
             require(counter not in backups, f"Duplicate backup counter: {counter}")
-            backups[counter] = filename
-    return folder["uid"], backups
+            backups[counter] = (filename, node["uid"])
+    return folder["uid"], repo_id, backups
 
 
 def transfer(operation, source, target):
@@ -128,37 +251,50 @@ def transfer(operation, source, target):
             and summary["failedItems"] == 0, f"{operation} failed or was skipped.")
 
 
-def validate_members(archive, destination):
-    """Use Python's safety filter; additionally reject ambiguous archive paths."""
-    members = archive.getmembers()
-    names = {}
-    for member in members:
+def validated_members(archive):
+    """Validate as we extract so large stores are decompressed only once."""
+    root = PurePosixPath(".lore")
+    is_directory = {}
+    for member in archive:
         path = PurePosixPath(member.name)
-        name = str(path)
-        require(not path.is_absolute() and ".." not in path.parts,
+        require(path.is_relative_to(root) and ".." not in path.parts
+                and (member.isdir() or member.isreg()),
                 f"Unsafe archive path: {member.name!r}")
-        require(name != "." or member.isdir(), "Archive root must be a directory.")
-        require(name not in names, f"Duplicate archive path: {member.name!r}")
-        names[name] = member
-        tarfile.data_filter(member, str(destination))
-    for name in names:
-        for parent in PurePosixPath(name).parents:
-            entry = names.get(str(parent))
-            require(entry is None or entry.isdir(), f"Archive parent is not a directory: {str(parent)!r}")
-    return members
+        require(path not in is_directory, f"Duplicate archive path: {member.name!r}")
+        # GNU tar emits each directory before its children.
+        require(path == root or is_directory.get(path.parent),
+                f"Missing archive parent directory: {str(path.parent)!r}")
+        is_directory[path] = member.isdir()
+        yield member
+    require(is_directory.get(root), "Archive has no Lore repository.")
 
 
 def build_archive(source, archive_path):
     # TAR_OPTIONS can contain --remove-files or suppress warnings. Never inherit it.
-    result = subprocess.run(
-        ["tar", "--create", "--gzip", "--file", str(archive_path), "--directory", str(source), "."],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        env={**os.environ, "TAR_OPTIONS": "", "GZIP": ""},
-    )
+    with locked_store(source):
+        result = subprocess.run(
+            ["tar", "--create", "--gzip", "--file", str(archive_path),
+             "--directory", str(source), ".lore"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            env={**os.environ, "TAR_OPTIONS": "", "GZIP": ""},
+        )
     # GNU tar can skip sockets with a warning and exit 0. All warnings are fatal.
     require(result.returncode == 0 and not result.stderr, f"Archiving failed: {result.stderr.strip()!r}")
-    with tarfile.open(archive_path, "r:gz") as archive:
-        validate_members(archive, archive_path.parent / "validation")
+
+
+def restore_archive(archive_path, staged):
+    """Exercise the same offline restore before upload and after download."""
+    staged.mkdir(mode=0o700)
+    with gzip.open(archive_path, "rb") as compressed, tarfile.open(fileobj=compressed, mode="r|") as archive:
+        archive.extractall(staged, members=validated_members(archive), filter="data")
+        # Tar stops before gzip necessarily checks its trailer.
+        while compressed.read(1024 * 1024):
+            pass
+    check_store(staged)
+    lore(staged, "repository", "verify")
+    # Only ever reset a private, newly extracted store, never a user's checkout.
+    lore(staged, "reset", ".")
+    return clean_repository(staged)
 
 
 def publish_directory(staged, destination):
@@ -179,82 +315,104 @@ def publish_directory(staged, destination):
 
 
 def push(path):
-    source = Path(os.path.abspath(path))
-    name = check_name(source.name)
+    if path is None:
+        here = Path.cwd()
+        source = next((p for p in (here, *here.parents) if os.path.lexists(p / ".lore")), here)
+    else:
+        source = Path(os.path.abspath(path))
     source_stat = source.lstat()
-    require(stat.S_ISDIR(source_stat.st_mode), "PATH must be a real directory.")
+    require(stat.S_ISDIR(source_stat.st_mode), "PATH must be a real Lore repository directory.")
+    repo = clean_repository(source)
+    # A Lore name may include a namespace such as team/project.
+    key = quote(repo.name, safe="")
     identity = account()
-    folder, backups = inventory(name)
+    folder, repo_id, backups = inventory(key)
+    require(repo_id in {None, repo.id}, f"Name {repo.name!r} belongs to a different Lore repository on Drive.")
     counter = max(backups, default=0) + 1
-    filename = f"{name}-{counter}.tar.gz"
-    remote = f"{ROOT}/{name}"
-    show_plan("uploaded", identity[1], str(source), f"{remote}/{filename}")
+    filename = f"{repo.id}-{counter}.lore.tar.gz"
+    remote = f"{ROOT}/{key}"
+    show_plan("uploaded", identity[1], str(source), f"{remote}/{filename}", repo, counter)
+    print("  Contents:     Local .lore history and branches only. Ignored files are excluded.")
     if not confirm():
         print("  Cancelled. No upload performed.")
         return
 
-    require(os.path.samestat(source_stat, source.lstat()), "Source directory changed; run push again.")
     with tempfile.TemporaryDirectory(prefix="backup-push-") as temporary:
         work = Path(temporary)
-        require(not work.resolve().is_relative_to(source.resolve()), "Set TMPDIR outside PATH.")
+        require(not work.resolve().is_relative_to(source.resolve()), "Set TMPDIR outside the repository.")
         archive = work / filename
-        with stage(1, "Archiving directory"):
+        with stage(1, "Archiving Lore and testing the checkout"):
+            require(os.path.samestat(source_stat, source.lstat()) and clean_repository(source) == repo,
+                    "Source repository changed. Run push again.")
             build_archive(source, archive)
+            require(restore_archive(archive, work / "checkout") == repo,
+                    "Test restore does not match the approved Lore revision.")
         # The prompt and compression can take time; never silently change an
         # approved destination or account when another process changes state.
         with stage(2, "Checking Proton Drive"):
-            require(account() == identity and inventory(name) == (folder, backups),
+            require(account() == identity and inventory(key) == (folder, repo_id, backups),
                     "Drive account or backups changed; run push again.")
-        size = archive.stat().st_size
-        size_label = f"{size / 1024:.1f} KiB" if size >= 1024 else f"{size} bytes"
-        with stage(3, f"Uploading {size_label}"):
+        with stage(3, f"Uploading {size_label(archive.stat().st_size)}"):
             if folder is None:
-                drive("create-folder", ROOT, name)
+                drive("create-folder", ROOT, key)
             transfer("upload", archive, remote)
+    print(f"Backed up {repo}. To restore, run backup pull {shlex.quote(repo.name)} --number {counter}")
 
 
-def pull(name):
+def pull(name, dest, number):
     check_name(name)
-    destination = Path.cwd() / name
+    require(number is None or number > 0, "Backup numbers start at 1.")
+    key = quote(name, safe="")
+    destination = Path.cwd() / (dest if dest is not None else name.split("/")[-1])
     # lexists also detects dangling symlinks. Check before any Drive access.
     require(not os.path.lexists(destination), f"Destination already exists: {destination}")
+    require(destination.parent.is_dir(), f"Missing destination parent: {destination.parent}")
+    destination = destination.parent.resolve(strict=True) / destination.name
+    require(shutil.which("lore"), "Install lore before restoring a repository.")
     identity = account()
-    folder, backups = inventory(name)
-    require(backups, f"No backups found for {name!r}.")
-    filename = backups[max(backups)]
-    remote = f"{ROOT}/{name}/{filename}"
-    show_plan("restored", identity[1], remote, str(destination))
+    folder, repo_id, backups = inventory(key)
+    require(backups, f"No Lore backups found for {name!r}.")
+    counter = max(backups) if number is None else number
+    require(counter in backups, f"No backup #{counter} for {name!r}. Latest is #{max(backups)}.")
+    filename, _ = backups[counter]
+    remote = f"{ROOT}/{key}/{filename}"
+    show_plan("restored", identity[1], remote, str(destination), name, counter)
     if not confirm():
         print("  Cancelled. No download performed.")
         return
     with stage(1, "Checking Proton Drive"):
-        require(account() == identity and inventory(name) == (folder, backups),
+        require(account() == identity and inventory(key) == (folder, repo_id, backups),
                 "Drive account or backups changed; run pull again.")
     # Same filesystem as the destination, so publishing can be one atomic rename.
-    with tempfile.TemporaryDirectory(prefix=".backup-pull-", dir=Path.cwd()) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".backup-pull-", dir=destination.parent) as temporary:
         work = Path(temporary)
         archive_path = work / filename
         with stage(2, "Downloading archive"):
             transfer("download", remote, work)
             require(not archive_path.is_symlink() and archive_path.is_file(), "Missing downloaded archive.")
-        staged = work / "contents"
-        with stage(3, "Restoring directory"):
-            staged.mkdir(mode=0o700)
-            with gzip.open(archive_path, "rb") as compressed, tarfile.open(fileobj=compressed, mode="r:") as archive:
-                members = validate_members(archive, staged)
-                archive.extractall(staged, members=members, filter="data")
-                # Tar stops at its end marker, before gzip necessarily checks its
-                # trailer. Consume the rest to verify the CRC and catch truncation.
-                while compressed.read(1024 * 1024):
-                    pass
+        staged = work / "checkout"
+        with stage(3, "Verifying and checking out Lore"):
+            repo = restore_archive(archive_path, staged)
+            require((repo.name, repo.id) == (name, repo_id), "Downloaded Lore repository does not match the backup.")
             publish_directory(staged, destination)
+            # Lore stores the absolute instance path, which only exists now.
+            try:
+                lore(destination, "repository", "update-path")
+            except (BackupError, OSError) as exc:
+                raise BackupError(f"Checkout restored to {destination}, but Lore could not record its path. "
+                                  f"Run 'lore repository update-path' there. {exc}") from exc
+    print(f"Restored {repo} to {destination}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("push", help="confirm, archive a directory, and upload it").add_argument("path", metavar="PATH")
-    sub.add_parser("pull", help="restore the highest numbered backup into a new directory").add_argument("name", metavar="DIR_NAME")
+    upload = sub.add_parser("push", help="back up a clean Lore repository")
+    upload.add_argument("path", nargs="?", metavar="PATH", help="repository root (default: enclosing Lore repository)")
+    download = sub.add_parser("pull", help="restore a Lore backup as a new checkout")
+    download.add_argument("name", metavar="NAME", help="Lore repository name")
+    download.add_argument("dest", nargs="?", metavar="DEST", help="new directory (default: ./NAME without namespace)")
+    download.add_argument("--number", type=int, metavar="N", help="backup number (default: latest)")
     args = parser.parse_args(argv)
     try:
         require(sys.version_info >= (3, 12) and sys.platform.startswith("linux"),
@@ -262,11 +420,11 @@ def main(argv=None):
         if args.command == "push":
             push(args.path)
         else:
-            pull(args.name)
+            pull(args.name, args.dest, args.number)
     except (KeyError, TypeError):
         print("backup: unexpected Proton Drive JSON; stopping", file=sys.stderr)
         return 1
-    except (BackupError, OSError, tarfile.TarError, EOFError, ValueError) as exc:
+    except (BackupError, OSError, tarfile.TarError, zlib.error, EOFError, ValueError) as exc:
         print(f"backup: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
